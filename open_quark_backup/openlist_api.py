@@ -271,6 +271,11 @@ class OpenListClient:
             return
         self._request_json('POST', '/api/fs/remove', {'dir': dir_path, 'names': list(names)})
 
+    def delete_dir(self, path: str) -> None:
+        """删除远端目录（OpenList 的 remove 对目录也是递归删除）。"""
+        dir_path, name = posixpath.split('/' + (path or '').lstrip('/'))
+        self.remove(dir_path or '/', [name])
+
     def delete_file(self, path: str) -> None:
         # 远端路径是 POSIX 语义（永远用 '/' 分隔），不能用 os.path.split：
         # 在 Windows 上它只认 '\\'，会把整个路径当成文件名。

@@ -15,7 +15,7 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import tzinfo
-from typing import Optional
+from typing import List, Optional
 
 from mcdreforged.api.all import Serializable
 
@@ -70,6 +70,11 @@ class Config(Serializable):
     remote_dir: str = '/夸克/Minecraft_Backup'
     #: 备份包名前缀，完整包名为 {filename_prefix}YYYYMMDD_HHMMSS.tar。
     filename_prefix: str = 'pb_backup_'
+    #: 单个分卷的体积上限（MB，可填小数）。<=0 表示不分卷，仍按单个 tar 上传。
+    #: 分卷时每一卷都是独立的合法 tar，上传到远端同名文件夹下的 partNN.tar。
+    volume_size_mb: float = 0.0
+    #: 打包时整目录跳过的名字（默认排除 PB 的导出缓存与日志，它们可随时重新生成）。
+    exclude_dirs: List[str] = ['export', 'logs']
     #: 远端最多保留份数；<=0 表示永不自动清理（永久保留所有备份）。
     max_keep: int = 4
     #: 清理时判定"有效备份包"的最小体积，用于挡掉异常空壳与 exFAT 隐藏文件。
@@ -106,6 +111,9 @@ class ResolvedConfig:
     openlist_token: str
     remote_dir: str
     filename_prefix: str
+    #: 分卷上限（字节）；0 表示不分卷。
+    volume_size_bytes: int
+    exclude_dirs: List[str]
     max_keep: int
     min_valid_size_bytes: int
     as_task: bool
@@ -411,6 +419,8 @@ def resolve_config(cfg: Config, server) -> ResolvedConfig:
         openlist_token=token,
         remote_dir=normalize_remote_dir(cfg.remote_dir),
         filename_prefix=filename_prefix,
+        volume_size_bytes=max(0, int(float(cfg.volume_size_mb or 0) * 1024 * 1024)),
+        exclude_dirs=[n.strip() for n in (cfg.exclude_dirs or []) if n and n.strip()],
         max_keep=int(cfg.max_keep),
         min_valid_size_bytes=int(cfg.min_valid_size_bytes),
         as_task=bool(cfg.as_task),

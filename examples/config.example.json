@@ -12,6 +12,11 @@
   "openlist_token": "",
   "remote_dir": "/夸克/Minecraft_Backup",
   "filename_prefix": "pb_backup_",
+  "volume_size_mb": 60,
+  "exclude_dirs": [
+    "export",
+    "logs"
+  ],
   "max_keep": 4,
   "min_valid_size_bytes": 8192,
   "as_task": true,

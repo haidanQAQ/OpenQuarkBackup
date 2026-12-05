@@ -91,12 +91,13 @@ def _relative_posix(path: str, root: str) -> str:
     return '' if rel == '.' else rel.replace(os.sep, '/')
 
 
-def scan_payload(root: str, db_path: str) -> Payload:
+def scan_payload(root: str, db_path: str, exclude_dirs: Sequence[str] = ()) -> Payload:
     """
     扫描 ``root`` 下需要打包的内容。
 
     ``db_path`` 只用于：① 计算体积时计入；② 遍历时跳过原文件（归档里放的是快照）。
     """
+    excluded = {n for n in (exclude_dirs or ()) if n}
     root = os.path.abspath(root)
     db_path = os.path.abspath(db_path)
     db_name = os.path.basename(db_path)
@@ -109,7 +110,7 @@ def scan_payload(root: str, db_path: str) -> Payload:
     payload.total_bytes += db_size
 
     for dirpath, dirnames, filenames in os.walk(root, topdown=True):
-        dirnames[:] = sorted(d for d in dirnames if not should_skip_dir(d))
+        dirnames[:] = sorted(d for d in dirnames if not should_skip_dir(d) and d not in excluded)
         rel_dir = _relative_posix(dirpath, root)
 
         for dirname in dirnames:
@@ -343,3 +344,105 @@ def _human_size(num: int) -> str:
             return '{:.1f}{}'.format(value, unit) if unit != 'B' else '{:.0f}B'.format(value)
         value /= 1024
     return '{:.1f}TB'.format(value)
+
+# --------------------------------------------------------------------- 分卷
+@dataclass
+class Volume:
+    """一个分卷的打包清单。"""
+
+    index: int
+    files: List[Tuple[str, str, int]] = field(default_factory=list)
+    extra_files: List[Tuple[str, str]] = field(default_factory=list)
+    total_bytes: int = 0
+
+    @property
+    def name(self) -> str:
+        return 'part{:02d}.tar'.format(self.index)
+
+
+def plan_volumes(payload: Payload, snapshot_path: str, limit_bytes: int,
+                 extra_files: Sequence[Tuple[str, str]] = ()) -> List[Volume]:
+    """
+    按体积上限把清单切成若干卷。
+
+    规则：
+    * 数据库快照与 ``extra_files`` 固定放进第 1 卷（它们必须和索引一起恢复）；
+    * 单个文件超过上限时独占一卷（不拆分单个文件，保证每一卷都是可直接解开的合法 tar）；
+    * ``limit_bytes <= 0`` 时返回单卷，等价于旧行为。
+    """
+    entries: List[Tuple[str, str, int]] = []
+    db_size = os.path.getsize(snapshot_path) if os.path.exists(snapshot_path) else 0
+    entries.append((snapshot_path, payload.db_name, db_size))
+    for abs_path, arc in extra_files:
+        if os.path.isfile(abs_path):
+            entries.append((abs_path, arc, os.path.getsize(abs_path)))
+    entries.extend(payload.files)
+
+    if limit_bytes <= 0:
+        vol = Volume(index=1)
+        vol.files = list(entries)
+        vol.total_bytes = sum(size for _, _, size in entries)
+        for abs_path, arc in extra_files:
+            if os.path.isfile(abs_path):
+                vol.extra_files.append((abs_path, arc))
+        return [vol]
+
+    volumes: List[Volume] = []
+    current = Volume(index=1)
+    for abs_path, arc, size in entries:
+        need = size
+        if current.files and current.total_bytes + need > limit_bytes:
+            volumes.append(current)
+            current = Volume(index=len(volumes) + 1)
+        current.files.append((abs_path, arc, need))
+        current.total_bytes += need
+    if current.files:
+        volumes.append(current)
+    if not volumes:
+        volumes.append(Volume(index=1))
+    return volumes
+
+
+def build_volume_tars(out_dir: str, base_name: str, volumes: Sequence[Volume],
+                      total_bytes: int,
+                      progress: Optional[Callable[[int, int, str], None]] = None,
+                      cancel_check: Optional[Callable[[], bool]] = None) -> List[Tuple[str, int]]:
+    """
+    把每个分卷各写成一个独立 tar，返回 ``[(路径, 体积)]``。
+
+    与"先做一个大 tar 再按字节切"相比，这样每一卷都能单独解开，恢复时逐卷解压到同一
+    目录即可，不需要 ``cat`` 拼接。
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    result: List[Tuple[str, int]] = []
+    done = 0
+    last_report = 0.0
+
+    for vol in volumes:
+        path = os.path.join(out_dir, '{}_{}'.format(base_name, vol.name))
+        if os.path.exists(path):
+            os.remove(path)
+        try:
+            with tarfile.open(path, mode='w', format=tarfile.PAX_FORMAT) as tar:
+                for abs_path, arc, size in vol.files:
+                    if cancel_check is not None and cancel_check():
+                        raise PackError('任务已取消')
+                    if not os.path.isfile(abs_path):
+                        continue
+                    try:
+                        tar.add(abs_path, arcname=arc, recursive=False)
+                    except (OSError, tarfile.TarError) as e:
+                        raise PackError('写入分卷失败 {} -> {}: {}'.format(abs_path, arc, e)) from None
+                    done += size
+                    now = time.time()
+                    if progress is not None and (now - last_report >= 5.0):
+                        last_report = now
+                        progress(done, total_bytes, vol.name)
+        except tarfile.TarError as e:
+            raise PackError('创建分卷失败: {}'.format(e)) from None
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            raise PackError('分卷为空: {}'.format(path))
+        result.append((path, os.path.getsize(path)))
+    if progress is not None:
+        progress(done, total_bytes, '')
+    return result

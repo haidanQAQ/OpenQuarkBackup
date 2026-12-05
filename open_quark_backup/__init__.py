@@ -38,7 +38,7 @@ from .config import Config, ResolvedConfig
 from .cron import CronSyntaxError
 from .job import BackupJob
 from .openlist_api import OpenListClient, OpenListError, redact
-from .prune import human_size
+from .prune import human_size, is_valid_backup_dir
 from .prune import RemoteEntry, decide_prune, sort_newest_first
 from .scheduler import CronScheduler
 
@@ -259,6 +259,10 @@ class OpenQuarkBackupPlugin:
             ('openlist_token', redact(r.openlist_token)),
             ('remote_dir', r.remote_dir),
             ('filename_prefix', r.filename_prefix),
+            ('volume_size_mb', '{}（{}）'.format(
+                round(r.volume_size_bytes / 1048576, 2) if r.volume_size_bytes else 0,
+                '不分卷（单文件上传）' if r.volume_size_bytes <= 0 else '按此上限切分卷')),
+            ('exclude_dirs', ', '.join(r.exclude_dirs) if r.exclude_dirs else '(不排除)'),
             ('max_keep', '{}（{}）'.format(r.max_keep, '不自动清理' if r.max_keep <= 0 else '保留最新 N 份')),
             ('min_valid_size_bytes', str(r.min_valid_size_bytes)),
             ('as_task', str(r.as_task)),
@@ -318,6 +322,24 @@ class OpenQuarkBackupPlugin:
                 return
 
             entries = [RemoteEntry.from_openlist(item) for item in items]
+
+            # 分卷模式：远端是目录，逐个统计卷数与总体积
+            dir_entries = [e for e in entries if e.is_dir and is_valid_backup_dir(e.name, r.filename_prefix)]
+            if dir_entries:
+                dir_entries.sort(key=lambda e: e.name, reverse=True)
+                source.reply(RText('===== 远端分卷备份（{} 份）====='.format(len(dir_entries)), RColor.aqua))
+                for entry in dir_entries:
+                    total = 0
+                    count = 0
+                    try:
+                        children = client.list_dir(r.remote_dir.rstrip('/') + '/' + entry.name, refresh=True)
+                        for child in children:
+                            total += int(child.get('size') or 0)
+                            count += 1
+                    except OpenListError as e:
+                        self.logger.warning('读取分卷目录失败 {}: {}'.format(entry.name, e))
+                    source.reply(RText('  {}  {} 卷  {}'.format(
+                        entry.name, count or '?', human_size(total) if total else '(读取失败)'), RColor.gray))
             # 复用清理逻辑做过滤：max_keep=0 表示"只看不删"，valid/suspicious 的判定
             # 与真正清理时完全一致，不再各写一套，避免两处规则漂移
             decision = decide_prune(entries, r.filename_prefix, max_keep=0,

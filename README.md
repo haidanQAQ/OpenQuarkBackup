@@ -56,6 +56,8 @@ python -m mcdreforged pack -i . -o dist
 | `openlist_token` | `""` | 静态 Token，填了就优先用它；留空则用账号密码登录，过期自动重新登录 |
 | `remote_dir` | `"/夸克/Minecraft_Backup"` | 远端目录，不存在会自动创建 |
 | `filename_prefix` | `"pb_backup_"` | 备份包前缀，完整包名是 `{prefix}YYYYMMDD_HHMMSS.tar` |
+| `volume_size_mb` | `0` | 单个分卷的体积上限（MB，可填小数）。`0` = 不分卷，仍上传单个 tar；大于 0 时把归档切成多卷，逐卷上传到同名文件夹 |
+| `exclude_dirs` | `["export","logs"]` | 打包时整目录跳过的名字。PB 的 `export/` 是导出缓存（可达数 GB 且可随时重建），默认不打包 |
 | `max_keep` | `4` | 远端最多保留份数。**小于等于 0 表示永不清理，永久保留所有备份** |
 | `min_valid_size_bytes` | `8192` | 判定“有效备份包”的最小体积，用来挡掉异常空壳和 exFAT 的 `._*` 文件 |
 | `as_task` | `true` | 走 OpenList 的异步上传任务，并轮询到任务真正结束 |
@@ -74,6 +76,8 @@ python -m mcdreforged pack -i . -o dist
     "openlist_username": "admin",
     "openlist_password": "换成你自己的密码",
     "remote_dir": "/夸克/Minecraft_Backup",
+    "volume_size_mb": 60,
+    "exclude_dirs": ["export", "logs"],
     "max_keep": 4,
     "cron": "0 2 * * 1",
     "timezone": "Asia/Shanghai"
@@ -119,6 +123,41 @@ python -m mcdreforged pack -i . -o dist
 | `!!oqb list` | 刷新并列出远端有效备份包 |
 | `!!oqb config` | 打印当前生效配置（密码和 Token 已脱敏） |
 | `!!oqb reload` | 重载 config.json，校验并刷新定时计划 |
+
+## 分卷上传
+
+大仓库（几个 GB）一次性上传会把 OpenList 所在机器的内存吃光（实测在 iStoreOS 上直接把路由器 OOM），因此可以开启分卷：
+
+```json
+"volume_size_mb": 60
+```
+
+行为：
+
+* 打包阶段就按体积上限切分，**每一卷都是独立的合法 tar**（不是把一个大 tar 按字节切断，不需要 `cat` 拼接）；
+* 数据库快照与 PB 配置文件固定放在第 1 卷；
+* 单个文件超过上限时独占一卷，不会把文件拆开；
+* 远端结构变成“同名文件夹 + 卷文件”：
+
+```
+/夸克/Minecraft_Backup/
+├── pb_backup_20261207_020000/
+│   ├── part01.tar
+│   ├── part02.tar
+│   └── part03.tar
+└── pb_backup_20261214_020000/
+    └── ...
+```
+
+* 滚动清理按**文件夹**计数：`max_keep=4` 就是保留最近 4 份备份集，整目录删除；
+* `!!oqb list` 会分别列出单文件包与分卷包（卷数 + 总体积）。
+
+恢复时把该目录下所有 `partNN.tar` 下到同一个目录，逐个解开即可（各卷文件互不重叠）：
+
+```sh
+mkdir restore && cd restore
+for f in ../parts/*.tar; do tar -xf "$f"; done
+```
 
 ## 几个说明
 

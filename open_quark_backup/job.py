@@ -163,6 +163,7 @@ class BackupJob:
         snapshot_path = os.path.join(cfg.temp_dir, 'oqb_snapshot_{}.db'.format(name))
         started_ts = time.time()
         uploaded_size = 0
+        volume_paths = []
         try:
             self.phase = PHASE_PACKING
             # 写任何东西之前先看暂存盘够不够：快照本身就要一份数据库大小的空间，
@@ -174,7 +175,7 @@ class BackupJob:
             packer.snapshot_database(cfg.db_path, snapshot_path)
             self._check_cancel()
 
-            payload = packer.scan_payload(cfg.pb_files_dir, cfg.db_path)
+            payload = packer.scan_payload(cfg.pb_files_dir, cfg.db_path, cfg.exclude_dirs)
             if not payload.files and payload.total_bytes <= 0:
                 raise RuntimeError('仓库目录里没有可打包的内容: {}'.format(cfg.pb_files_dir))
             self.logger.info('待打包 {} 个文件，约 {}（数据库 {}）'.format(
@@ -191,30 +192,80 @@ class BackupJob:
                 else:
                     self.logger.warning('include_pb_config=true 但找不到配置文件: {}'.format(cfg.pb_config_path))
 
-            self.logger.info('生成无压缩 tar 归档 …')
-            uploaded_size = packer.build_tar(
-                tar_path, payload, snapshot_path, extra_files=extra,
-                progress=self._on_pack_progress,
-                # 传输取消信号：GB 级归档写十分钟是常事，`!!oqb reload`/插件卸载时
-                # 不能只能干等它写完
-                cancel_check=self._cancel.is_set,
-            )
-            self.last_size = uploaded_size
-            self.logger.info('归档完成: {}（{}）'.format(name, _human(uploaded_size)))
-            self._check_cancel()
+            base_name = name[:-4] if name.endswith('.tar') else name
+            volume_limit = cfg.volume_size_bytes
 
-            # 4) 上传
-            self.phase = PHASE_UPLOADING
-            client = self._client()
-            client.ensure_dir(cfg.remote_dir)
-            self._upload_with_retry(client, tar_path, remote_path, uploaded_size)
+            if volume_limit > 0:
+                # ---- 分卷模式：每卷是独立 tar，远端放在同名文件夹下
+                volumes = packer.plan_volumes(payload, snapshot_path, volume_limit, extra)
+                self.logger.info('生成 {} 个分卷（单卷上限 {}）…'.format(
+                    len(volumes), _human(volume_limit)))
+                built = packer.build_volume_tars(
+                    cfg.temp_dir, base_name, volumes, payload.total_bytes,
+                    progress=self._on_pack_progress,
+                    cancel_check=self._cancel.is_set,
+                )
+                self._check_cancel()
+                total_size = sum(size for _, size in built)
+                self.last_size = total_size
+                self.logger.info('分卷完成: {} 卷，共 {}'.format(len(built), _human(total_size)))
 
-            # 5) 校验
-            self.phase = PHASE_VERIFYING
-            self.logger.info('校验远端文件 …')
-            if not client.verify(remote_path, uploaded_size):
-                raise RuntimeError('远端校验失败：{} 不存在或大小不一致（本地 {} 字节）'.format(
-                    remote_path, uploaded_size))
+                remote_folder = cfg.remote_dir.rstrip('/') + '/' + base_name
+                self.phase = PHASE_UPLOADING
+                client = self._client()
+                client.ensure_dir(cfg.remote_dir)
+                client.ensure_dir(remote_folder)
+                for idx, (path, size) in enumerate(built, start=1):
+                    self._check_cancel()
+                    remote_part = remote_folder + '/' + os.path.basename(path)
+                    self.logger.info('上传分卷 {}/{}: {}（{}）'.format(
+                        idx, len(built), os.path.basename(path), _human(size)))
+                    self._upload_with_retry(client, path, remote_part, size)
+
+                self.phase = PHASE_VERIFYING
+                self.logger.info('校验远端分卷 …')
+                bad = []
+                for idx, (path, size) in enumerate(built, start=1):
+                    remote_part = remote_folder + '/' + os.path.basename(path)
+                    if not client.verify(remote_part, size):
+                        bad.append(os.path.basename(path))
+                if bad:
+                    raise RuntimeError('远端分卷校验失败: {}'.format(', '.join(bad)))
+
+                self.phase = PHASE_PRUNING
+                self._prune_volumes(client, base_name)
+                self.last_ok = True
+                self.logger.info('备份成功: {}（{} 卷 / {}，耗时 {:.1f}s）'.format(
+                    base_name, len(built), _human(total_size), time.time() - started_ts))
+                volume_paths = [path for path, _ in built]
+                # 分卷模式已经完成了上传/校验/清理，直接返回；否则会继续执行下面的
+                # 单文件尾段（会导致二次“备份成功”日志与空包上传）
+                return
+            else:
+                self.logger.info('生成无压缩 tar 归档 …')
+                uploaded_size = packer.build_tar(
+                    tar_path, payload, snapshot_path, extra_files=extra,
+                    progress=self._on_pack_progress,
+                    # 传输取消信号：GB 级归档写十分钟是常事，`!!oqb reload`/插件卸载时
+                    # 不能只能干等它写完
+                    cancel_check=self._cancel.is_set,
+                )
+                self.last_size = uploaded_size
+                self.logger.info('归档完成: {}（{}）'.format(name, _human(uploaded_size)))
+                self._check_cancel()
+
+                # 4) 上传
+                self.phase = PHASE_UPLOADING
+                client = self._client()
+                client.ensure_dir(cfg.remote_dir)
+                self._upload_with_retry(client, tar_path, remote_path, uploaded_size)
+
+                # 5) 校验
+                self.phase = PHASE_VERIFYING
+                self.logger.info('校验远端文件 …')
+                if not client.verify(remote_path, uploaded_size):
+                    raise RuntimeError('远端校验失败：{} 不存在或大小不一致（本地 {} 字节）'.format(
+                        remote_path, uploaded_size))
 
             # 6) 滚动清理
             self.phase = PHASE_PRUNING
@@ -224,6 +275,12 @@ class BackupJob:
             self.logger.info('备份成功: {}（{}，耗时 {:.1f}s）'.format(
                 name, _human(uploaded_size), time.time() - started_ts))
         finally:
+            for vp in volume_paths:
+                try:
+                    if os.path.isfile(vp):
+                        os.remove(vp)
+                except OSError:
+                    pass
             removed = packer.cleanup_artifacts(cfg.temp_dir, tar_path, snapshot_path, started_ts)
             if removed:
                 self.logger.debug('已清理本地临时文件: {}'.format(', '.join(os.path.basename(p) for p in removed)))
@@ -280,6 +337,37 @@ class BackupJob:
                     if self._cancel.wait(min(30.0, 5.0 * attempt)):
                         raise RuntimeError('任务已取消')
         raise RuntimeError('上传重试 {} 次后仍失败: {}'.format(attempts, last_error))
+
+    def _prune_volumes(self, client: OpenListClient, just_uploaded: str) -> None:
+        """分卷模式：以文件夹为一"份备份"做滚动清理。"""
+        cfg = self._cfg()
+        if cfg.max_keep <= 0:
+            self.logger.info('max_keep={} <= 0，跳过自动清理（永久保留所有备份）'.format(cfg.max_keep))
+            return
+        try:
+            items = client.list_dir(cfg.remote_dir, refresh=True)
+        except OpenListError as e:
+            self.logger.warning('读取远端目录失败，跳过本次清理: {}'.format(e))
+            return
+        entries = [prune.RemoteEntry.from_openlist(item) for item in items]
+        decision = prune.decide_prune_dirs(
+            entries,
+            filename_prefix=cfg.filename_prefix,
+            max_keep=cfg.max_keep,
+        )
+        if not decision.to_delete:
+            self.logger.info('远端现有 {} 份有效备份集，未超过 max_keep={}，无需清理'.format(
+                len(decision.valid), cfg.max_keep))
+            return
+        for entry in decision.to_delete:
+            if entry.name == just_uploaded:
+                continue
+            try:
+                client.delete_dir(cfg.remote_dir.rstrip('/') + '/' + entry.name)
+                self.last_removed.append(entry.name)
+                self.logger.info('已删除旧备份集: {}'.format(entry.name))
+            except OpenListError as e:
+                self.logger.warning('删除旧备份集失败 {}: {}'.format(entry.name, e))
 
     def _prune(self, client: OpenListClient, just_uploaded: str) -> None:
         cfg = self._cfg()

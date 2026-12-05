@@ -141,3 +141,27 @@ def decide_prune(
 
 def sort_newest_first(entries: Sequence[RemoteEntry]) -> List[RemoteEntry]:
     return sorted(entries, key=lambda e: e.name, reverse=True)
+
+# --------------------------------------------------------------------- 分卷
+def build_dir_pattern(filename_prefix: str) -> 're.Pattern[str]':
+    """构造严格匹配分卷目录 ``{prefix}YYYYMMDD_HHMMSS`` 的正则。"""
+    return re.compile('^' + re.escape(filename_prefix) + r'\d{8}_\d{6}$')
+
+
+def is_valid_backup_dir(name: str, filename_prefix: str) -> bool:
+    return build_dir_pattern(filename_prefix).match(name) is not None
+
+
+def decide_prune_dirs(entries: Iterable[RemoteEntry], filename_prefix: str,
+                      max_keep: int) -> PruneDecision:
+    """分卷模式下的滚动清理：一个目录 = 一份备份集，按名字里的时间码排序。"""
+    decision = PruneDecision()
+    for entry in entries:
+        if not entry.is_dir or not is_valid_backup_dir(entry.name, filename_prefix):
+            decision.ignored.append(entry)
+            continue
+        decision.valid.append(entry)
+    decision.valid.sort(key=lambda e: e.name)
+    if max_keep > 0 and len(decision.valid) > max_keep:
+        decision.to_delete = decision.valid[:len(decision.valid) - max_keep]
+    return decision

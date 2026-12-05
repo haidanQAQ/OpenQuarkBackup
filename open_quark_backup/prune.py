@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 #: 包名中的时间码格式，与 ``filename_prefix`` 拼接后整体匹配。
 _TIMESTAMP_FORMAT = '%Y%m%d_%H%M%S'
@@ -165,3 +165,51 @@ def decide_prune_dirs(entries: Iterable[RemoteEntry], filename_prefix: str,
     if max_keep > 0 and len(decision.valid) > max_keep:
         decision.to_delete = decision.valid[:len(decision.valid) - max_keep]
     return decision
+
+
+def backup_key(entry: RemoteEntry, filename_prefix: str) -> Optional[str]:
+    """
+    把"同一份备份"的两种形态归一成同一个键。
+
+    分卷模式上传的是 ``{prefix}YYYYMMDD_HHMMSS/`` 目录，旧版本上传的是
+    ``{prefix}YYYYMMDD_HHMMSS.tar`` 单个文件。切换模式后两种形态会同时存在于远端，
+    如果只认其中一种，另一种就会永远留在云端占配额，所以清理时要按时间码统一计数。
+    """
+    if entry.is_dir:
+        return entry.name if is_valid_backup_dir(entry.name, filename_prefix) else None
+    if is_valid_backup_name(entry.name, filename_prefix):
+        return entry.name[:-len('.tar')]
+    return None
+
+
+def decide_prune_sets(entries: Iterable[RemoteEntry], filename_prefix: str,
+                      max_keep: int, min_valid_size_bytes: int = 0) -> PruneDecision:
+    """
+    文件与目录混用时的滚动清理：每份备份只占一个 `max_keep` 名额。
+
+    ``min_valid_size_bytes`` 只对文件生效（目录没有体积）；体积过小的文件进
+    ``suspicious``，既不计入配额也不会被删，留给运维自己判断。
+    """
+    decision = PruneDecision()
+    groups: Dict[str, List[RemoteEntry]] = {}
+    for entry in entries:
+        key = backup_key(entry, filename_prefix)
+        if key is None:
+            decision.ignored.append(entry)
+            continue
+        if not entry.is_dir and entry.size <= min_valid_size_bytes:
+            decision.suspicious.append(entry)
+            continue
+        groups.setdefault(key, []).append(entry)
+
+    # 目录优先于同名文件：万一两种形态撞了同一个时间码，留目录（它才是完整的备份集）
+    for key in sorted(groups):
+        group = sorted(groups[key], key=lambda e: (not e.is_dir, e.name))
+        decision.valid.append(group[0])
+        decision.to_delete.extend(group[1:])
+
+    if max_keep > 0 and len(decision.valid) > max_keep:
+        decision.to_delete.extend(decision.valid[:len(decision.valid) - max_keep])
+        del decision.valid[:len(decision.valid) - max_keep]
+    return decision
+

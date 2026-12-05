@@ -208,6 +208,10 @@ class BackupJob:
                 self._check_cancel()
                 total_size = sum(size for _, size in built)
                 self.last_size = total_size
+                # 分卷模式下远端是「同名文件夹」，把 last_name 换成没有 .tar 的名字，
+                # 否则 !!oqb status / 日志里显示的文件名在远端根本不存在
+                self.last_name = base_name
+                volume_paths = [path for path, _ in built]
                 self.logger.info('分卷完成: {} 卷，共 {}'.format(len(built), _human(total_size)))
 
                 remote_folder = cfg.remote_dir.rstrip('/') + '/' + base_name
@@ -215,29 +219,35 @@ class BackupJob:
                 client = self._client()
                 client.ensure_dir(cfg.remote_dir)
                 client.ensure_dir(remote_folder)
-                for idx, (path, size) in enumerate(built, start=1):
-                    self._check_cancel()
-                    remote_part = remote_folder + '/' + os.path.basename(path)
-                    self.logger.info('上传分卷 {}/{}: {}（{}）'.format(
-                        idx, len(built), os.path.basename(path), _human(size)))
-                    self._upload_with_retry(client, path, remote_part, size)
+                try:
+                    for idx, (path, size) in enumerate(built, start=1):
+                        self._check_cancel()
+                        remote_part = remote_folder + '/' + os.path.basename(path)
+                        self.logger.info('上传分卷 {}/{}: {}（{}）'.format(
+                            idx, len(built), os.path.basename(path), _human(size)))
+                        self._upload_with_retry(client, path, remote_part, size)
 
-                self.phase = PHASE_VERIFYING
-                self.logger.info('校验远端分卷 …')
-                bad = []
-                for idx, (path, size) in enumerate(built, start=1):
-                    remote_part = remote_folder + '/' + os.path.basename(path)
-                    if not client.verify(remote_part, size):
-                        bad.append(os.path.basename(path))
-                if bad:
-                    raise RuntimeError('远端分卷校验失败: {}'.format(', '.join(bad)))
+                    self.phase = PHASE_VERIFYING
+                    self.logger.info('校验远端分卷 …')
+                    bad = []
+                    for idx, (path, size) in enumerate(built, start=1):
+                        remote_part = remote_folder + '/' + os.path.basename(path)
+                        if not client.verify(remote_part, size):
+                            bad.append(os.path.basename(path))
+                    if bad:
+                        raise RuntimeError('远端分卷校验失败: {}'.format(', '.join(bad)))
+                except Exception:
+                    # 上传到一半失败时会留下「只传了几卷」的残缺目录；它的名字完全符合
+                    # 备份集命名规则，既会被当成一份有效备份占住 max_keep 名额，恢复时又会
+                    # 少数据。失败就尽量删掉，删不掉也要在日志里说清楚。
+                    self._remove_remote_folder(client, remote_folder)
+                    raise
 
                 self.phase = PHASE_PRUNING
-                self._prune_volumes(client, base_name)
+                self._prune(client, remote_folder)
                 self.last_ok = True
                 self.logger.info('备份成功: {}（{} 卷 / {}，耗时 {:.1f}s）'.format(
                     base_name, len(built), _human(total_size), time.time() - started_ts))
-                volume_paths = [path for path, _ in built]
                 # 分卷模式已经完成了上传/校验/清理，直接返回；否则会继续执行下面的
                 # 单文件尾段（会导致二次“备份成功”日志与空包上传）
                 return
@@ -332,44 +342,35 @@ class BackupJob:
                     client.delete_task(task_id)
                     client.last_task_id = None
                 if attempt < attempts:
+                    # 夸克驱动是 NoOverwriteUpload：上一次失败留下的半截文件会让重试
+                    # 直接被"同名文件已存在"挡回去，所以先尽量把它删掉再重试。
+                    self._remove_remote_file(client, remote_path)
                     # 退避期间也要能被取消唤醒：用 Event.wait 而不是 time.sleep，
                     # 否则卸载插件要等最多 30 秒才退得掉
                     if self._cancel.wait(min(30.0, 5.0 * attempt)):
                         raise RuntimeError('任务已取消')
         raise RuntimeError('上传重试 {} 次后仍失败: {}'.format(attempts, last_error))
 
-    def _prune_volumes(self, client: OpenListClient, just_uploaded: str) -> None:
-        """分卷模式：以文件夹为一"份备份"做滚动清理。"""
-        cfg = self._cfg()
-        if cfg.max_keep <= 0:
-            self.logger.info('max_keep={} <= 0，跳过自动清理（永久保留所有备份）'.format(cfg.max_keep))
-            return
+    def _remove_remote_file(self, client: OpenListClient, remote_path: str) -> None:
         try:
-            items = client.list_dir(cfg.remote_dir, refresh=True)
-        except OpenListError as e:
-            self.logger.warning('读取远端目录失败，跳过本次清理: {}'.format(e))
-            return
-        entries = [prune.RemoteEntry.from_openlist(item) for item in items]
-        decision = prune.decide_prune_dirs(
-            entries,
-            filename_prefix=cfg.filename_prefix,
-            max_keep=cfg.max_keep,
-        )
-        if not decision.to_delete:
-            self.logger.info('远端现有 {} 份有效备份集，未超过 max_keep={}，无需清理'.format(
-                len(decision.valid), cfg.max_keep))
-            return
-        for entry in decision.to_delete:
-            if entry.name == just_uploaded:
-                continue
-            try:
-                client.delete_dir(cfg.remote_dir.rstrip('/') + '/' + entry.name)
-                self.last_removed.append(entry.name)
-                self.logger.info('已删除旧备份集: {}'.format(entry.name))
-            except OpenListError as e:
-                self.logger.warning('删除旧备份集失败 {}: {}'.format(entry.name, e))
+            client.delete_file(remote_path)
+            self.logger.info('已清理上次失败留下的远端文件: {}'.format(remote_path))
+        except Exception as e:  # 清理是尽力而为，绝不能盖住真正的上传错误
+            self.logger.debug('清理远端残留文件失败 {}: {}'.format(remote_path, e))
+
+    def _remove_remote_folder(self, client: OpenListClient, remote_folder: str) -> None:
+        try:
+            client.delete_dir(remote_folder)
+            self.logger.info('已清理上传失败的残缺分卷目录: {}'.format(remote_folder))
+        except Exception as e:
+            self.logger.warning('清理残缺分卷目录失败，请手工删除 {}: {}'.format(remote_folder, e))
 
     def _prune(self, client: OpenListClient, just_uploaded: str) -> None:
+        """
+        滚动清理：文件形态（单个 .tar）与目录形态（分卷）统一按时间码计数。
+
+        只认名字严格匹配、体积达标（文件）的条目；刚上传的那一份永远跳过。
+        """
         cfg = self._cfg()
         if cfg.max_keep <= 0:
             self.logger.info('max_keep={} <= 0，跳过自动清理（永久保留所有备份）'.format(cfg.max_keep))
@@ -382,7 +383,7 @@ class BackupJob:
             return
 
         entries = [prune.RemoteEntry.from_openlist(item) for item in items]
-        decision = prune.decide_prune(
+        decision = prune.decide_prune_sets(
             entries,
             filename_prefix=cfg.filename_prefix,
             max_keep=cfg.max_keep,
@@ -397,14 +398,20 @@ class BackupJob:
                 len(decision.valid), cfg.max_keep))
             return
 
+        # 远端路径是 POSIX 语义，Windows 上 os.path.basename 认不出 '/' 分隔
+        just_name = posixpath.basename(just_uploaded.rstrip('/'))
         for entry in decision.to_delete:
-            # 远端路径是 POSIX 语义，Windows 上 os.path.basename 认不出 '/' 分隔
-            if entry.name == posixpath.basename(just_uploaded):
+            if entry.name == just_name:
                 continue  # 绝不删除刚上传的那一份
+            target = cfg.remote_dir.rstrip('/') + '/' + entry.name
             try:
-                client.delete_file(cfg.remote_dir.rstrip('/') + '/' + entry.name)
+                if entry.is_dir:
+                    client.delete_dir(target)
+                    self.logger.info('已删除旧备份集: {}'.format(entry.name))
+                else:
+                    client.delete_file(target)
+                    self.logger.info('已删除旧备份: {}'.format(entry.name))
                 self.last_removed.append(entry.name)
-                self.logger.info('已删除旧备份: {}'.format(entry.name))
             except OpenListError as e:
                 self.logger.warning('删除旧备份失败 {}: {}'.format(entry.name, e))
 

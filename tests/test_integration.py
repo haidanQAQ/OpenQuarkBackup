@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import os
+import posixpath
 import shutil
 import sqlite3
 import sys
@@ -56,6 +57,10 @@ class FakeOpenList:
         self.login_http_401 = False
         self.login_json_401 = False
         self.login_count = 0
+        #: 这些远端路径的 PUT 直接返回 500（模拟传到一半失败）
+        self.fail_put_paths = set()
+        #: 以这些后缀结尾的远端路径 PUT 返回 500（分卷名带时间码，用后缀更好匹配）
+        self.fail_put_suffixes = set()
         self._lock = threading.Lock()
         self._next_task = 1
 
@@ -134,6 +139,10 @@ class FakeOpenList:
                             if p.startswith(prefix) and '/' not in p[len(prefix):]:
                                 content.append({'name': os.path.basename(p), 'size': len(blob),
                                                 'is_dir': False})
+                        for d in sorted(fake.dirs):
+                            if d.startswith(prefix) and '/' not in d[len(prefix):]:
+                                content.append({'name': os.path.basename(d), 'size': 0,
+                                                'is_dir': True})
                     return self._reply(200, {'code': 200, 'data': {'content': content}})
 
                 if path == '/api/fs/get':
@@ -160,6 +169,16 @@ class FakeOpenList:
                         for name in data['names']:
                             full = directory + '/' + name
                             if fake.files.pop(full, None) is not None:
+                                fake.removed.append(name)
+                                continue
+                            if full in fake.dirs:
+                                # OpenList 的 remove 对目录是递归删除
+                                fake.dirs.discard(full)
+                                prefix = full + '/'
+                                for p in [p for p in fake.files if p.startswith(prefix)]:
+                                    fake.files.pop(p, None)
+                                for d in [d for d in fake.dirs if d.startswith(prefix)]:
+                                    fake.dirs.discard(d)
                                 fake.removed.append(name)
                     return self._reply(200, {'code': 200})
 
@@ -235,6 +254,11 @@ class FakeOpenList:
                     remaining -= len(chunk)
                 blob = b''.join(chunks)
                 assert len(blob) == expected, 'content-length 与实际字节数不一致'
+
+                if target in fake.fail_put_paths or any(
+                        target.endswith(suffix) for suffix in fake.fail_put_suffixes):
+                    # 模拟传到一半失败：服务端没有落盘
+                    return self._reply(500, {'code': 500, 'message': 'disk full'})
 
                 with fake._lock:
                     fake.upload_headers.append({
@@ -343,7 +367,9 @@ def make_pb_files(root):
     return pb, db
 
 
-class JobEndToEndTest(unittest.TestCase):
+class _E2EBase(unittest.TestCase):
+    """端到端用例的公共夹具：真 sqlite 假仓库 + 假 OpenList + 假 MCDR。"""
+
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix='oqb_e2e_')
         self.fake = FakeOpenList()
@@ -380,6 +406,8 @@ class JobEndToEndTest(unittest.TestCase):
         self.assertFalse(job.is_running(), '任务超时未结束')
         return job
 
+
+class JobEndToEndTest(_E2EBase):
     def test_full_flow_upload_verify_prune(self):
         # 预置 3 个历史备份，max_keep=2 → 上传后应删掉最早的 2 份
         for name in ('pb_backup_20260101_020000.tar',
@@ -697,6 +725,85 @@ class ReloadKeepsJobTest(unittest.TestCase):
         plugin.unload()
         self.assertFalse(scheduler.is_alive(), '卸载后调度线程必须退出')
         self.assertIsNone(plugin.scheduler)
+
+
+class VolumeModeTest(_E2EBase):
+    """分卷模式（volume_size_mb > 0）：远端是一组 partNN.tar，清理按份计数。"""
+
+    #: 2097 字节的单卷上限，测试仓库一定会被切成多卷
+    SMALL_VOLUME_MB = 0.002
+
+    def _remote(self):
+        return REMOTE_DIR.rstrip('/')
+
+    def _seed_dir(self, name, part_bytes=b'old' * 100):
+        folder = self._remote() + '/' + name
+        self.fake.dirs.add(folder)
+        self.fake.files[folder + '/part01.tar'] = part_bytes
+        return folder
+
+    def test_volume_mode_uploads_parts_and_prunes_across_modes(self):
+        # 历史：最旧的分卷目录、中间的单文件包、较新的分卷目录 → max_keep=2
+        old_dir = self._seed_dir('pb_backup_20260101_020000')
+        self.fake.put_existing('pb_backup_20260108_020000.tar', 20 * 1024)
+        newer_dir = self._seed_dir('pb_backup_20260115_020000', b'new' * 100)
+
+        job = self.run_job(self.build_config(max_keep=2, volume_size_mb=self.SMALL_VOLUME_MB))
+        summary = job.summary()
+        self.assertTrue(summary['last_ok'], '任务应成功，实际错误: {}'.format(summary['last_error']))
+
+        name = summary['last_name']
+        self.assertFalse(name.endswith('.tar'), '分卷模式上报的应是文件夹名而不是文件名')
+        folder = self._remote() + '/' + name
+        self.assertIn(folder, self.fake.dirs)
+
+        parts = sorted(p for p in self.fake.files if p.startswith(folder + '/'))
+        self.assertGreaterEqual(len(parts), 2, '小卷上限下应切成多卷: {}'.format(parts))
+        names = []
+        for part in parts:
+            part_name = posixpath.basename(part)
+            # 分卷命名 = <备份集名>_partNN.tar，便于和备份集文件夹对上
+            self.assertTrue(part_name.startswith(name + '_part') and part_name.endswith('.tar'),
+                            '分卷命名不符合 <备份集名>_partNN.tar: {}'.format(part_name))
+            with tarfile.open(fileobj=io.BytesIO(self.fake.files[part]), mode='r:') as tar:
+                names.extend(tar.getnames())
+        self.assertIn('prime_backup.db', names, '快照必须落在某一卷里')
+        self.assertTrue(any(n.startswith('blobs/') for n in names), 'blobs 也应被分卷带走')
+        self.assertEqual(sum(len(self.fake.files[p]) for p in parts), summary['last_size'])
+
+        # 跨形态清理：最旧的分卷目录与单文件包都该被删，较新的目录保留
+        self.assertNotIn(old_dir, self.fake.dirs)
+        self.assertNotIn(old_dir + '/part01.tar', self.fake.files)
+        self.assertNotIn(self._remote() + '/pb_backup_20260108_020000.tar', self.fake.files)
+        self.assertIn(newer_dir, self.fake.dirs)
+        self.assertIn('pb_backup_20260101_020000', summary['removed'])
+        self.assertIn('pb_backup_20260108_020000.tar', summary['removed'])
+
+    def test_failed_volume_upload_leaves_no_partial_folder(self):
+        self.fake.fail_put_suffixes.add('_part02.tar')
+
+        job = self.run_job(self.build_config(
+            volume_size_mb=self.SMALL_VOLUME_MB, retry_times=0))
+        summary = job.summary()
+        self.assertFalse(summary['last_ok'], '传第二卷失败时整体应判失败')
+        self.assertIn('上传', summary['last_error'] or '')
+
+        base = self._remote()
+        leftovers = sorted(d for d in self.fake.dirs if d.startswith(base + '/'))
+        self.assertEqual([], leftovers, '失败后不应留下残缺分卷目录: {}'.format(leftovers))
+
+    def test_single_mode_prunes_old_volume_dirs(self):
+        # 从分卷模式切回单文件模式后，远端旧的目录也该按时间码被清掉
+        old_dir = self._seed_dir('pb_backup_20260101_020000')
+        self.fake.put_existing('pb_backup_20260102_020000.tar', 20 * 1024)
+
+        job = self.run_job(self.build_config(max_keep=1, volume_size_mb=0.0))
+        summary = job.summary()
+        self.assertTrue(summary['last_ok'], '任务应成功，实际错误: {}'.format(summary['last_error']))
+
+        self.assertNotIn(old_dir, self.fake.dirs)
+        self.assertNotIn(self._remote() + '/pb_backup_20260102_020000.tar', self.fake.files)
+        self.assertIn(self._remote() + '/' + summary['last_name'], self.fake.files)
 
 
 if __name__ == '__main__':
